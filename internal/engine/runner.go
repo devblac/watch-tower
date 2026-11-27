@@ -2,6 +2,9 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -196,17 +199,102 @@ func (r *Runner) handleEvents(ctx context.Context, events []Event) error {
 				return err
 			}
 		}
+		payload := toSinkPayload(ev, exec.rule.ID)
+		alertID, err := r.recordAlert(ctx, ev, payload, now)
+		if err != nil {
+			return err
+		}
 		for _, sinkID := range exec.rule.Sinks {
 			s := r.sinks[sinkID]
 			if s == nil {
 				continue
 			}
-			if err := s.Send(ctx, toSinkPayload(ev, exec.rule.ID)); err != nil {
+			sendErr := s.Send(ctx, payload)
+			status := "sent"
+			if sendErr != nil {
+				status = "failed"
+			}
+			if err := r.store.InsertSend(ctx, storage.Send{
+				AlertID:   alertID,
+				SinkID:    sinkID,
+				Status:    status,
+				CreatedAt: r.nowFunc(),
+			}); err != nil {
 				return err
+			}
+			if sendErr != nil {
+				return sendErr
 			}
 		}
 	}
 	return nil
+}
+
+// recordAlert writes the alert to the ledger before any sink is called, so
+// `watch-tower export alerts` shows every alert and its delivery outcome.
+func (r *Runner) recordAlert(ctx context.Context, ev Event, payload sink.EventPayload, now time.Time) (string, error) {
+	id, err := newAlertID()
+	if err != nil {
+		return "", err
+	}
+	doc := alertPayloadJSON(payload)
+	body, err := json.Marshal(doc)
+	if err != nil {
+		// An unencodable decoded arg must not stop alerting; keep the rest.
+		doc["args"] = nil
+		doc["args_error"] = err.Error()
+		if body, err = json.Marshal(doc); err != nil {
+			return "", fmt.Errorf("encode alert payload: %w", err)
+		}
+	}
+	if err := r.store.InsertAlert(ctx, storage.Alert{
+		ID:          id,
+		RuleID:      payload.RuleID,
+		Fingerprint: eventFingerprint(ev),
+		TxHash:      ev.TxHash,
+		PayloadJSON: string(body),
+		CreatedAt:   now,
+	}); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func newAlertID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate alert id: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// eventFingerprint identifies the on-chain event an alert came from, so
+// repeated alerts for the same event can be spotted in exports.
+func eventFingerprint(ev Event) string {
+	logIndex := ""
+	if ev.LogIndex != nil {
+		logIndex = fmt.Sprintf("%d", *ev.LogIndex)
+	}
+	return fmt.Sprintf("%s|%s|%s|%s|%d", ev.RuleID, ev.SourceID, ev.TxHash, logIndex, ev.AppID)
+}
+
+func alertPayloadJSON(p sink.EventPayload) map[string]any {
+	out := map[string]any{
+		"rule_id":   p.RuleID,
+		"chain":     p.Chain,
+		"source_id": p.SourceID,
+		"height":    p.Height,
+		"hash":      p.Hash,
+		"txhash":    p.TxHash,
+		"args":      p.Args,
+	}
+	if p.LogIndex != nil {
+		out["log_index"] = *p.LogIndex
+	}
+	if p.AppID != 0 {
+		out["app_id"] = p.AppID
+	}
+	return out
 }
 
 func allPredicates(preds []Predicate, args map[string]any) (bool, error) {
