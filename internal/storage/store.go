@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -253,4 +254,124 @@ func nullTime(t time.Time) any {
 		return nil
 	}
 	return t.UTC()
+}
+
+// Cursor is the persisted scan position of a source.
+type Cursor struct {
+	SourceID  string
+	Height    uint64
+	Hash      string
+	UpdatedAt time.Time
+}
+
+// ListCursors returns every stored cursor ordered by source id.
+func (s *Store) ListCursors(ctx context.Context) ([]Cursor, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT source_id, height, hash, updated_at FROM cursors ORDER BY source_id;
+`)
+	if err != nil {
+		return nil, fmt.Errorf("list cursors: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Cursor
+	for rows.Next() {
+		var c Cursor
+		if err := rows.Scan(&c.SourceID, &c.Height, &c.Hash, &c.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan cursor: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list cursors: %w", err)
+	}
+	return out, nil
+}
+
+// AlertFilter narrows ListAlerts. Zero values mean "no filter".
+type AlertFilter struct {
+	RuleID string
+	Since  time.Time
+	// Limit keeps only the most recent N alerts.
+	Limit int
+}
+
+// AlertWithSends is an alert together with its per-sink delivery records.
+type AlertWithSends struct {
+	Alert
+	Sends []Send
+}
+
+// ListAlerts returns alerts oldest first, each with its sink deliveries.
+func (s *Store) ListAlerts(ctx context.Context, f AlertFilter) ([]AlertWithSends, error) {
+	query := `
+SELECT a.id, a.rule_id, COALESCE(a.fingerprint, ''), COALESCE(a.txhash, ''),
+       COALESCE(a.payload_json, ''), a.created_at,
+       s.sink_id, s.status, s.response_code, s.created_at
+FROM alerts a
+LEFT JOIN sends s ON s.alert_id = a.id`
+	var args []any
+	if f.RuleID != "" {
+		query += ` WHERE a.rule_id = ?`
+		args = append(args, f.RuleID)
+	}
+	query += ` ORDER BY a.created_at, a.id, s.sink_id;`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list alerts: %w", err)
+	}
+	defer rows.Close()
+
+	var out []AlertWithSends
+	index := map[string]int{}
+	for rows.Next() {
+		var (
+			a      Alert
+			sinkID sql.NullString
+			status sql.NullString
+			code   sql.NullInt64
+			sentAt sql.NullTime
+		)
+		if err := rows.Scan(&a.ID, &a.RuleID, &a.Fingerprint, &a.TxHash, &a.PayloadJSON, &a.CreatedAt,
+			&sinkID, &status, &code, &sentAt); err != nil {
+			return nil, fmt.Errorf("scan alert: %w", err)
+		}
+		i, seen := index[a.ID]
+		if !seen {
+			i = len(out)
+			index[a.ID] = i
+			out = append(out, AlertWithSends{Alert: a})
+		}
+		if sinkID.Valid {
+			out[i].Sends = append(out[i].Sends, Send{
+				AlertID:      a.ID,
+				SinkID:       sinkID.String,
+				Status:       status.String,
+				ResponseCode: int(code.Int64),
+				CreatedAt:    sentAt.Time,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list alerts: %w", err)
+	}
+
+	// Ordering and time filtering happen here rather than in SQL because rows
+	// written with CURRENT_TIMESTAMP and with bound time values use different
+	// text layouts, which do not compare reliably as strings.
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	if !f.Since.IsZero() {
+		kept := out[:0]
+		for _, a := range out {
+			if !a.CreatedAt.Before(f.Since) {
+				kept = append(kept, a)
+			}
+		}
+		out = kept
+	}
+	if f.Limit > 0 && len(out) > f.Limit {
+		out = out[len(out)-f.Limit:]
+	}
+	return out, nil
 }
