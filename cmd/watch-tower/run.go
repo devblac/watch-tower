@@ -166,13 +166,13 @@ var runCmd = &cobra.Command{
 		}
 
 		if flagOnce {
-			passes := 0
+			ticks := 0
 			err := runner.CatchUp(ctx, func() {
 				if mtr != nil {
 					mtr.BlocksProcessed()
 				}
-				if passes++; passes%100 == 0 {
-					log.Info("catching up", "passes", passes)
+				if ticks++; ticks%100 == 0 {
+					log.Info("catching up", "ticks", ticks)
 				}
 			})
 			if err != nil {
