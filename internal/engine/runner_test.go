@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +38,8 @@ func TestRunnerPredicatesAndDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runner: %v", err)
 	}
-	runner.nowFunc = func() time.Time { return time.Now() }
+	now := time.Now()
+	runner.nowFunc = func() time.Time { return now }
 
 	evs := []Event{{
 		RuleID: "r1",
@@ -64,6 +66,25 @@ func TestRunnerPredicatesAndDryRun(t *testing.T) {
 	}
 	if s.count != 1 {
 		t.Fatalf("expected dedupe to skip duplicate send")
+	}
+
+	now = now.Add(time.Hour)
+	if err := runner.handleEvents(context.Background(), evs); err != nil {
+		t.Fatalf("handle after expiry: %v", err)
+	}
+	if s.count != 2 {
+		t.Fatalf("expected a second send after the configured TTL, got %d", s.count)
+	}
+}
+
+func TestNewRunnerRejectsInvalidDedupeTTL(t *testing.T) {
+	cfg := &config.Config{Rules: []config.Rule{{
+		ID:     "r1",
+		Dedupe: &config.Dedupe{Key: "txhash", TTL: "10xs"},
+	}}}
+	_, err := NewRunner(nil, cfg, nil, nil, nil, false, 0, 0)
+	if err == nil || !strings.Contains(err.Error(), "r1") || !strings.Contains(err.Error(), "dedupe.ttl") {
+		t.Fatalf("expected an error identifying the rule and dedupe.ttl, got %v", err)
 	}
 }
 
