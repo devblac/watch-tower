@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -75,5 +76,25 @@ sinks:
 
 	if _, err := Load(cfgPath); err == nil {
 		t.Fatalf("expected missing env to fail")
+	}
+}
+
+func TestRuleDedupeTTL(t *testing.T) {
+	rule := Rule{
+		ID:     "r1",
+		Source: "source",
+		Match:  MatchSpec{Type: "asset_transfer"},
+		Sinks:  []string{"sink"},
+		Dedupe: &Dedupe{Key: "txhash", TTL: "10xs"},
+	}
+	sources := map[string]struct{}{"source": {}}
+	sinks := map[string]*Sink{"sink": {}}
+	if err := rule.Validate(sources, sinks); err == nil || !strings.Contains(err.Error(), "dedupe.ttl") {
+		t.Fatalf("expected a dedupe.ttl error, got %v", err)
+	}
+
+	rule.Dedupe.TTL = "1h30m"
+	if err := rule.Validate(sources, sinks); err != nil {
+		t.Fatalf("valid dedupe.ttl rejected: %v", err)
 	}
 }

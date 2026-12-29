@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 	"gopkg.in/yaml.v3"
@@ -246,9 +247,23 @@ func (r *Rule) Validate(sourceIDs map[string]struct{}, sinkIDs map[string]*Sink)
 		if r.Dedupe.Key == "" || r.Dedupe.TTL == "" {
 			return errors.New("dedupe.key and dedupe.ttl are required when dedupe is set")
 		}
+		_, err := r.DedupeTTL()
+		return err
 	}
 
 	return nil
+}
+
+// DedupeTTL parses the configured duration, or returns zero for the default.
+func (r *Rule) DedupeTTL() (time.Duration, error) {
+	if r.Dedupe == nil || r.Dedupe.TTL == "" {
+		return 0, nil
+	}
+	ttl, err := time.ParseDuration(r.Dedupe.TTL)
+	if err != nil {
+		return 0, fmt.Errorf("dedupe.ttl: %w", err)
+	}
+	return ttl, nil
 }
 
 func (s *Sink) Validate() error {

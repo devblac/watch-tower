@@ -53,11 +53,9 @@ func NewRunner(store *storage.Store, cfg *config.Config, evmScanners map[string]
 		if err != nil {
 			return nil, fmt.Errorf("rule %s predicates: %w", r.ID, err)
 		}
-		var ttl time.Duration
-		if r.Dedupe != nil && r.Dedupe.TTL != "" {
-			if d, err := time.ParseDuration(r.Dedupe.TTL); err == nil {
-				ttl = d
-			}
+		ttl, err := r.DedupeTTL()
+		if err != nil {
+			return nil, fmt.Errorf("rule %s: %w", r.ID, err)
 		}
 		var rateLimit *TokenBucket
 		if r.RateLimit != nil {
