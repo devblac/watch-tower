@@ -13,6 +13,21 @@ import (
 // Store wraps SQLite-backed persistence for cursors, alerts, sends, and dedupe.
 type Store struct {
 	db *sql.DB
+	// memCursors, when set, receives cursor writes instead of the database.
+	memCursors map[string]memCursor
+}
+
+type memCursor struct {
+	height uint64
+	hash   string
+}
+
+// WithMemoryCursors returns a view of the store that starts from the saved
+// cursors but keeps cursor updates in memory. Dry runs use it so that a later
+// real run still sees the same blocks. The view shares the database handle and
+// is not safe for concurrent use.
+func (s *Store) WithMemoryCursors() *Store {
+	return &Store{db: s.db, memCursors: map[string]memCursor{}}
 }
 
 // Open initializes a SQLite database and runs minimal schema setup.
@@ -111,6 +126,10 @@ func (s *Store) UpsertCursor(ctx context.Context, sourceID string, height uint64
 	if sourceID == "" {
 		return errors.New("sourceID required")
 	}
+	if s.memCursors != nil {
+		s.memCursors[sourceID] = memCursor{height: height, hash: hash}
+		return nil
+	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO cursors (source_id, height, hash, updated_at)
 VALUES (?, ?, ?, CURRENT_TIMESTAMP)
@@ -127,6 +146,9 @@ ON CONFLICT(source_id) DO UPDATE SET
 
 // GetCursor retrieves the cursor for a source.
 func (s *Store) GetCursor(ctx context.Context, sourceID string) (height uint64, hash string, ok bool, err error) {
+	if c, found := s.memCursors[sourceID]; found {
+		return c.height, c.hash, true, nil
+	}
 	row := s.db.QueryRowContext(ctx, `
 SELECT height, hash FROM cursors WHERE source_id = ?;
 `, sourceID)

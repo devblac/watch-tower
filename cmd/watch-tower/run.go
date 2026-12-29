@@ -29,8 +29,8 @@ var (
 )
 
 func init() {
-	runCmd.Flags().BoolVar(&flagOnce, "once", false, "Process one tick and exit")
-	runCmd.Flags().BoolVar(&flagDryRun, "dry-run", false, "Do not send to sinks")
+	runCmd.Flags().BoolVar(&flagOnce, "once", false, "Process all confirmed blocks since the last run, then exit")
+	runCmd.Flags().BoolVar(&flagDryRun, "dry-run", false, "Do not send to sinks or save progress")
 	runCmd.Flags().Uint64Var(&flagFrom, "from", 0, "Start from height/round override")
 	runCmd.Flags().Uint64Var(&flagTo, "to", 0, "Stop at height/round (inclusive)")
 	runCmd.Flags().StringVar(&flagHealth, "health", "", "Health check HTTP address (e.g., :8080)")
@@ -58,6 +58,9 @@ var runCmd = &cobra.Command{
 			return fmt.Errorf("open storage: %w", err)
 		}
 		defer store.Close()
+		if flagDryRun {
+			store = store.WithMemoryCursors()
+		}
 
 		evmClients := map[string]evm.BlockClient{}
 		algoClients := map[string]algorand.AlgodClient{}
@@ -162,6 +165,27 @@ var runCmd = &cobra.Command{
 			return err
 		}
 
+		if flagOnce {
+			passes := 0
+			err := runner.CatchUp(ctx, func() {
+				if mtr != nil {
+					mtr.BlocksProcessed()
+				}
+				if passes++; passes%100 == 0 {
+					log.Info("catching up", "passes", passes)
+				}
+			})
+			if err != nil {
+				if mtr != nil {
+					mtr.Errors()
+				}
+				log.Error("run error", "error", err)
+				return err
+			}
+			log.Info("caught up", "dry_run", flagDryRun)
+			return nil
+		}
+
 		for {
 			if err := runner.RunOnce(ctx); err != nil {
 				if mtr != nil {
@@ -174,11 +198,7 @@ var runCmd = &cobra.Command{
 				mtr.BlocksProcessed()
 			}
 			log.Info("tick complete", "dry_run", flagDryRun)
-			if flagOnce {
-				break
-			}
 			time.Sleep(1 * time.Second)
 		}
-		return nil
 	},
 }

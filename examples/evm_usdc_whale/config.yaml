@@ -26,4 +26,4 @@ sinks:
   - id: slack
     type: slack
     webhook_url: ${SLACK_WEBHOOK_URL}
-    template: "🐋 Large USDC Transfer\n\nAmount: {{value}} USDC\nFrom: {{from}}\nTo: {{to}}\nTx: {{txhash}}\nBlock: {{height}}"
+    template: "🐋 Large USDC Transfer\n\nAmount: {{value}} (USDC base units, 6 decimals)\nFrom: {{from}}\nTo: {{to}}\nTx: {{txhash}}\nBlock: {{height}}"

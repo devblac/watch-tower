@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
-	"text/template"
 	"time"
 )
 
@@ -31,10 +31,18 @@ type Sender interface {
 type httpSender struct {
 	url     string
 	method  string
-	render  *template.Template
+	render  *messageTemplate
 	client  *http.Client
 	headers map[string]string
 }
+
+// Replaying a backlog can outpace a chat webhook (Slack allows about one
+// message per second), so rate-limited sends are retried a few times.
+const (
+	maxSendAttempts   = 5
+	defaultRetryAfter = time.Second
+	maxRetryAfter     = 30 * time.Second
+)
 
 // NewWebhookSender builds a generic HTTP sink.
 func NewWebhookSender(url, method, tmpl string, headers map[string]string) (Sender, error) {
@@ -73,7 +81,7 @@ func NewTeamsSender(url, tmpl string) (Sender, error) {
 }
 
 func (s *httpSender) Send(ctx context.Context, payload EventPayload) error {
-	bodyStr, err := executeTemplate(s.render, payload)
+	bodyStr, err := s.render.execute(payload)
 	if err != nil {
 		return err
 	}
@@ -84,9 +92,31 @@ func (s *httpSender) Send(ctx context.Context, payload EventPayload) error {
 		return fmt.Errorf("marshal body: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, s.method, s.url, bytes.NewReader(reqBody))
+	for attempt := 1; ; attempt++ {
+		status, wait, err := s.post(ctx, reqBody)
+		if err != nil {
+			return err
+		}
+		if status < 300 {
+			return nil
+		}
+		if status != http.StatusTooManyRequests || attempt == maxSendAttempts {
+			return fmt.Errorf("sink http status %d", status)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
+// post makes one delivery attempt and returns the HTTP status and, for a
+// rate-limited response, how long to wait before the next attempt.
+func (s *httpSender) post(ctx context.Context, body []byte) (int, time.Duration, error) {
+	req, err := http.NewRequestWithContext(ctx, s.method, s.url, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("new request: %w", err)
+		return 0, 0, fmt.Errorf("new request: %w", err)
 	}
 	for k, v := range s.headers {
 		req.Header.Set(k, v)
@@ -94,40 +124,18 @@ func (s *httpSender) Send(ctx context.Context, payload EventPayload) error {
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("send request: %w", err)
+		return 0, 0, fmt.Errorf("send request: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("sink http status %d", resp.StatusCode)
-	}
-	return nil
+	return resp.StatusCode, retryAfter(resp.Header.Get("Retry-After")), nil
 }
 
-func parseTemplate(tmpl string) (*template.Template, error) {
-	if tmpl == "" {
-		tmpl = "ALERT {{.RuleID}} {{.Chain}} {{.TxHash}}"
+func retryAfter(header string) time.Duration {
+	secs, err := strconv.Atoi(header)
+	if err != nil || secs < 0 {
+		return defaultRetryAfter
 	}
-	funcs := template.FuncMap{
-		"pretty_json": func(v any) string {
-			out, _ := json.MarshalIndent(v, "", "  ")
-			return string(out)
-		},
-		"short_addr": func(addr string) string {
-			if len(addr) <= 10 {
-				return addr
-			}
-			return addr[:6] + "..." + addr[len(addr)-4:]
-		},
-	}
-	return template.New("msg").Funcs(funcs).Parse(tmpl)
-}
-
-func executeTemplate(t *template.Template, data any) (string, error) {
-	var buf bytes.Buffer
-	if err := t.Execute(&buf, data); err != nil {
-		return "", fmt.Errorf("render template: %w", err)
-	}
-	return buf.String(), nil
+	return min(time.Duration(secs)*time.Second, maxRetryAfter)
 }
 
 func defaultClient() *http.Client {

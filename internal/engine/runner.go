@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -154,6 +155,60 @@ func (r *Runner) RunOnce(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// CatchUp processes every eligible block/round of every source, from the saved
+// cursor (or the configured start) to the confirmed head, then returns.
+// onPass, if set, is called after each pass over the sources.
+func (r *Runner) CatchUp(ctx context.Context, onPass func()) error {
+	for {
+		before, err := r.cursors(ctx)
+		if err != nil {
+			return err
+		}
+		if err := r.RunOnce(ctx); err != nil {
+			return err
+		}
+		if onPass != nil {
+			onPass()
+		}
+		after, err := r.cursors(ctx)
+		if err != nil {
+			return err
+		}
+		// A reorg rewind changes the cursor hash, so it counts as progress and
+		// the block is retried on the next pass.
+		if maps.Equal(before, after) {
+			return nil
+		}
+	}
+}
+
+type cursor struct {
+	height uint64
+	hash   string
+}
+
+func (r *Runner) cursors(ctx context.Context) (map[string]cursor, error) {
+	out := make(map[string]cursor, len(r.evmScan)+len(r.algoScan))
+	add := func(id string) error {
+		h, hash, ok, err := r.store.GetCursor(ctx, id)
+		if err == nil && ok {
+			out[id] = cursor{height: h, hash: hash}
+		}
+		return err
+	}
+	for id := range r.evmScan {
+		if err := add(id); err != nil {
+			return nil, err
+		}
+	}
+	for id := range r.algoScan {
+		if err := add(id); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (r *Runner) handleEvents(ctx context.Context, events []Event) error {
